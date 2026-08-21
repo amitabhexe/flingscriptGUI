@@ -41,7 +41,10 @@ local SteppedConnection = nil
 local isNoclipEnabled = false
 local flingMode = 1
 local antiKillLoopRunning = false
-local antiAFKEnabled = false
+local antiKillModifiedParts = {}
+local antiFlingPlayerConnections = {}
+local antiFlingModifiedParts = {}
+local antiAFKEnabled = true
 local antiAFKConnection = nil
 local chatSpamActive = false
 local chatSpamLoopRunning = false
@@ -50,6 +53,16 @@ local ignoreFriendsEnabled = false
 
 local selectedTargets = {}
 local selectedIgnored = {}
+local persistentTargets = {}
+
+-- Performance caches (non-UI). These are invalidated only when target state
+-- or the server population changes instead of being rebuilt every fling tick.
+local targetCache = {}
+local targetCacheDirty = true
+local cachedTargetInput = ""
+local cachedIgnoreText = ""
+local cachedIgnoreExact = {}
+local cachedIgnorePartial = {}
 local friendCache = {}
 local friendCacheTime = {}
 
@@ -66,11 +79,13 @@ end
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = GUI_ID
 screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+screenGui.DisplayOrder = 1000
 screenGui.Parent = game:GetService("CoreGui")
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(330, 590)
-frame.Position = UDim2.new(0.5, -165, 0.5, -295)
+frame.Size = UDim2.fromOffset(360, 640)
+frame.Position = UDim2.new(0.5, -180, 0.5, -320)
 frame.BackgroundColor3 = Color3.fromRGB(29, 29, 29)
 frame.BackgroundTransparency = 0.03
 frame.BorderSizePixel = 0
@@ -174,7 +189,7 @@ spamPage.Parent = content
 
 local statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -20, 0, 17)
-statusLabel.Position = UDim2.fromOffset(10, 570)
+statusLabel.Position = UDim2.fromOffset(10, 615)
 statusLabel.BackgroundTransparency = 1
 statusLabel.Text = "Status: Ready"
 statusLabel.TextColor3 = Color3.fromRGB(175, 175, 175)
@@ -218,10 +233,13 @@ end
 
 -- Fling page
 local inputBox = makeBox(flingPage, 0, "Target: all / nonfriends / username", "all")
-local ignoreBox = makeBox(flingPage, 38, "Ignore: comma-separated; prefix = for exact", "")
+inputBox.TextSize = 12
+
+local ignoreBox = makeBox(flingPage, 38, "Ignore names, commas; use = for exact", "")
+ignoreBox.TextSize = 11
 
 local targetStatusCard = Instance.new("TextLabel")
-targetStatusCard.Size = UDim2.new(1, 0, 0, 48)
+targetStatusCard.Size = UDim2.new(1, 0, 0, 56)
 targetStatusCard.Position = UDim2.fromOffset(0, 76)
 targetStatusCard.BackgroundColor3 = Color3.fromRGB(24, 24, 24)
 targetStatusCard.TextColor3 = Color3.fromRGB(205, 205, 205)
@@ -231,66 +249,71 @@ targetStatusCard.TextWrapped = true
 targetStatusCard.TextXAlignment = Enum.TextXAlignment.Left
 targetStatusCard.TextYAlignment = Enum.TextYAlignment.Center
 targetStatusCard.Parent = flingPage
-Instance.new("UICorner", targetStatusCard).CornerRadius = UDim.new(0, 6)
+Instance.new("UICorner", targetStatusCard).CornerRadius = UDim.new(0, 7)
 
 local selectorBar = Instance.new("Frame")
-selectorBar.Size = UDim2.new(1, 0, 0, 30)
-selectorBar.Position = UDim2.fromOffset(0, 132)
+selectorBar.Size = UDim2.new(1, 0, 0, 34)
+selectorBar.Position = UDim2.fromOffset(0, 141)
 selectorBar.BackgroundTransparency = 1
 selectorBar.Parent = flingPage
 
-local targetSelectorTab = makeButton(selectorBar, 0, "TARGETS ▼")
-targetSelectorTab.Size = UDim2.new(0.34, -3, 1, 0)
+local targetSelectorTab = makeButton(selectorBar, 0, "TARGETS  ▼")
+targetSelectorTab.Size = UDim2.new(0.34, -4, 1, 0)
 targetSelectorTab.BackgroundColor3 = Color3.fromRGB(80, 20, 20)
 
-local ignoreSelectorTab = makeButton(selectorBar, 0, "IGNORE ▼")
-ignoreSelectorTab.Size = UDim2.new(0.34, -3, 1, 0)
-ignoreSelectorTab.Position = UDim2.new(0.34, 3, 0, 0)
+local ignoreSelectorTab = makeButton(selectorBar, 0, "IGNORE  ▼")
+ignoreSelectorTab.Size = UDim2.new(0.34, -4, 1, 0)
+ignoreSelectorTab.Position = UDim2.new(0.34, 2, 0, 0)
 
 local selectorClearBtn = makeButton(selectorBar, 0, "CLEAR")
-selectorClearBtn.Size = UDim2.new(0.32, -3, 1, 0)
-selectorClearBtn.Position = UDim2.new(0.68, 3, 0, 0)
+selectorClearBtn.Size = UDim2.new(0.32, -4, 1, 0)
+selectorClearBtn.Position = UDim2.new(0.68, 2, 0, 0)
 
--- Dropdown panel. Hidden until TARGETS or IGNORE is clicked.
 local selectorDrop = Instance.new("Frame")
-selectorDrop.Size = UDim2.new(1, 0, 0, 215)
-selectorDrop.Position = UDim2.fromOffset(0, 166)
+selectorDrop.Size = UDim2.new(1, 0, 0, 214)
+selectorDrop.Position = UDim2.fromOffset(0, 180)
 selectorDrop.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+selectorDrop.BorderSizePixel = 0
 selectorDrop.Visible = false
-selectorDrop.ZIndex = 10
+selectorDrop.Active = false
+selectorDrop.ZIndex = 100
 selectorDrop.Parent = flingPage
-Instance.new("UICorner", selectorDrop).CornerRadius = UDim.new(0, 7)
+Instance.new("UICorner", selectorDrop).CornerRadius = UDim.new(0, 8)
+
 local selectorDropStroke = Instance.new("UIStroke")
 selectorDropStroke.Thickness = 1
 selectorDropStroke.Transparency = 0.35
+selectorDropStroke.ZIndex = 101
 selectorDropStroke.Parent = selectorDrop
 
 local selectorHeader = Instance.new("TextLabel")
-selectorHeader.Size = UDim2.new(1, -12, 0, 20)
-selectorHeader.Position = UDim2.fromOffset(6, 4)
+selectorHeader.Size = UDim2.new(1, -12, 0, 18)
+selectorHeader.Position = UDim2.fromOffset(6, 5)
 selectorHeader.BackgroundTransparency = 1
-selectorHeader.Text = "TARGETS"
-selectorHeader.TextColor3 = Color3.fromRGB(220,220,220)
+selectorHeader.Text = "TARGET PLAYERS"
+selectorHeader.TextColor3 = Color3.fromRGB(220, 220, 220)
 selectorHeader.Font = Enum.Font.GothamSemibold
-selectorHeader.TextSize = 10
+selectorHeader.TextSize = 9
 selectorHeader.TextXAlignment = Enum.TextXAlignment.Left
-selectorHeader.ZIndex = 11
+selectorHeader.ZIndex = 102
 selectorHeader.Parent = selectorDrop
 
-local selectorSearch = makeBox(selectorDrop, 28, "Search active players...", "")
+local selectorSearch = makeBox(selectorDrop, 0, "Search active players...", "")
 selectorSearch.Size = UDim2.new(1, -12, 0, 28)
 selectorSearch.Position = UDim2.fromOffset(6, 27)
-selectorSearch.ZIndex = 11
+selectorSearch.TextSize = 11
+selectorSearch.ZIndex = 102
 
 local playerScroll = Instance.new("ScrollingFrame")
-playerScroll.Size = UDim2.new(1, -12, 0, 147)
+playerScroll.Size = UDim2.new(1, -12, 0, 150)
 playerScroll.Position = UDim2.fromOffset(6, 60)
-playerScroll.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+playerScroll.BackgroundColor3 = Color3.fromRGB(27, 27, 27)
 playerScroll.BorderSizePixel = 0
 playerScroll.ScrollBarThickness = 4
 playerScroll.CanvasSize = UDim2.fromOffset(0, 0)
 playerScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-playerScroll.ZIndex = 11
+playerScroll.Active = true
+playerScroll.ZIndex = 102
 playerScroll.Parent = selectorDrop
 Instance.new("UICorner", playerScroll).CornerRadius = UDim.new(0, 6)
 
@@ -299,48 +322,72 @@ playerLayout.Padding = UDim.new(0, 3)
 playerLayout.SortOrder = Enum.SortOrder.LayoutOrder
 playerLayout.Parent = playerScroll
 
-local ignoreFriendsBtn = makeButton(flingPage, 170, "Ignore Friends: OFF")
+local ignoreFriendsBtn = makeButton(flingPage, 176, "Ignore Friends: OFF")
+
 local selectedInfoLabel = Instance.new("TextLabel")
-selectedInfoLabel.Size = UDim2.new(1, 0, 0, 16)
-selectedInfoLabel.Position = UDim2.fromOffset(0, 208)
+selectedInfoLabel.Size = UDim2.new(1, 0, 0, 18)
+selectedInfoLabel.Position = UDim2.fromOffset(0, 212)
 selectedInfoLabel.BackgroundTransparency = 1
-selectedInfoLabel.Text = "Selected targets: 0 • Selected ignores: 0"
-selectedInfoLabel.TextColor3 = Color3.fromRGB(150, 150, 150)
+selectedInfoLabel.Text = "Selected targets: 0  •  Selected ignores: 0"
+selectedInfoLabel.TextColor3 = Color3.fromRGB(145, 145, 145)
 selectedInfoLabel.Font = Enum.Font.Gotham
 selectedInfoLabel.TextSize = 9
 selectedInfoLabel.TextXAlignment = Enum.TextXAlignment.Left
 selectedInfoLabel.Parent = flingPage
 
+local actionsLabel = Instance.new("TextLabel")
+actionsLabel.Size = UDim2.new(1, 0, 0, 14)
+actionsLabel.Position = UDim2.fromOffset(0, 236)
+actionsLabel.BackgroundTransparency = 1
+actionsLabel.Text = "ACTIONS"
+actionsLabel.TextColor3 = Color3.fromRGB(155, 155, 155)
+actionsLabel.Font = Enum.Font.GothamSemibold
+actionsLabel.TextSize = 9
+actionsLabel.TextXAlignment = Enum.TextXAlignment.Left
+actionsLabel.Parent = flingPage
+
 local modeContainer = Instance.new("Frame")
-modeContainer.Size = UDim2.new(1, 0, 0, 32)
-modeContainer.Position = UDim2.fromOffset(0, 232)
+modeContainer.Size = UDim2.new(1, 0, 0, 34)
+modeContainer.Position = UDim2.fromOffset(0, 252)
 modeContainer.BackgroundTransparency = 1
 modeContainer.Parent = flingPage
 
-local toggleBtnMode = makeButton(modeContainer, 0, "Mode 1")
-toggleBtnMode.Size = UDim2.new(0.28, -3, 1, 0)
-local toggleBtnMain = makeButton(modeContainer, 0, "Fling Players: OFF")
-toggleBtnMain.Size = UDim2.new(0.72, -3, 1, 0)
-toggleBtnMain.Position = UDim2.new(0.28, 3, 0, 0)
+local toggleBtnMode = makeButton(modeContainer, 0, "MODE 1")
+toggleBtnMode.Size = UDim2.new(0.27, -4, 1, 0)
 
-local touchFlingBtn = makeButton(flingPage, 270, "Touch Fling: OFF")
-local antiFlingBtn = makeButton(flingPage, 306, "Anti Fling: OFF")
-local antiKillBtn = makeButton(flingPage, 342, "Anti Kill Parts: ON")
-local loadBtn = makeButton(flingPage, 378, "Noclip: OFF")
-local antiAFKBtn = makeButton(flingPage, 414, "Anti-AFK: OFF")
+local toggleBtnMain = makeButton(modeContainer, 0, "FLING  •  OFF")
+toggleBtnMain.Size = UDim2.new(0.73, -4, 1, 0)
+toggleBtnMain.Position = UDim2.new(0.27, 2, 0, 0)
+
+local toolsLabel = Instance.new("TextLabel")
+toolsLabel.Size = UDim2.new(1, 0, 0, 14)
+toolsLabel.Position = UDim2.fromOffset(0, 298)
+toolsLabel.BackgroundTransparency = 1
+toolsLabel.Text = "TOOLS / PROTECTION"
+toolsLabel.TextColor3 = Color3.fromRGB(155, 155, 155)
+toolsLabel.Font = Enum.Font.GothamSemibold
+toolsLabel.TextSize = 9
+toolsLabel.TextXAlignment = Enum.TextXAlignment.Left
+toolsLabel.Parent = flingPage
+
+local touchFlingBtn = makeButton(flingPage, 317, "Touch Fling: OFF")
+local antiFlingBtn = makeButton(flingPage, 353, "Anti Fling: OFF")
+local antiKillBtn = makeButton(flingPage, 389, "Anti Kill Parts: ON")
+local loadBtn = makeButton(flingPage, 425, "Noclip: OFF")
+local antiAFKBtn = makeButton(flingPage, 461, "Anti-AFK: ON")
 
 -- Chat-spam page
 local spamTargetBox = makeBox(spamPage, 0, "Target name...", "")
 local spamIntervalBox = makeBox(spamPage, 40, "Delay (seconds)", "3.5")
 local spamToggleBtn = makeButton(spamPage, 80, "START SPAM")
 
-local fixedSpamMessage = "SCRIPT BY ＡＭＩＴＡＢＨ ＤＡＬＡＬ\n=====================================================\nＤＡＬＡＬ ON TOP"
+local fixedSpamMessage = "SCRIPT BY AMITABH DALAL=====================================================DALAL ON TOP"
 
 local fixedMessageTitle = Instance.new("TextLabel")
 fixedMessageTitle.Size = UDim2.new(1, 0, 0, 18)
 fixedMessageTitle.Position = UDim2.fromOffset(0, 122)
 fixedMessageTitle.BackgroundTransparency = 1
-fixedMessageTitle.Text = "FIXED MESSAGE (sent after every message)"
+fixedMessageTitle.Text = "FIXED MESSAGE  •  LOCKED"
 fixedMessageTitle.TextColor3 = Color3.fromRGB(170, 170, 170)
 fixedMessageTitle.Font = Enum.Font.GothamSemibold
 fixedMessageTitle.TextSize = 10
@@ -349,7 +396,7 @@ fixedMessageTitle.Parent = spamPage
 
 local fixedMessageBox = Instance.new("TextLabel")
 fixedMessageBox.Size = UDim2.new(1, 0, 0, 54)
-fixedMessageBox.Position = UDim2.fromOffset(0, 134)
+fixedMessageBox.Position = UDim2.fromOffset(0, 142)
 fixedMessageBox.BackgroundColor3 = Color3.fromRGB(24, 24, 24)
 fixedMessageBox.TextColor3 = Color3.fromRGB(200, 200, 200)
 fixedMessageBox.Text = fixedSpamMessage
@@ -363,7 +410,7 @@ Instance.new("UICorner", fixedMessageBox).CornerRadius = UDim.new(0, 6)
 
 local editorTitle = Instance.new("TextLabel")
 editorTitle.Size = UDim2.new(1, -74, 0, 18)
-editorTitle.Position = UDim2.fromOffset(0, 193)
+editorTitle.Position = UDim2.fromOffset(0, 206)
 editorTitle.BackgroundTransparency = 1
 editorTitle.Text = "MESSAGE EDITOR"
 editorTitle.TextColor3 = Color3.fromRGB(170, 170, 170)
@@ -372,14 +419,14 @@ editorTitle.TextSize = 10
 editorTitle.TextXAlignment = Enum.TextXAlignment.Left
 editorTitle.Parent = spamPage
 
-local addMessageBtn = makeButton(spamPage, 210, "+ ADD")
+local addMessageBtn = makeButton(spamPage, 0, "+ ADD")
 addMessageBtn.Size = UDim2.fromOffset(68, 24)
-addMessageBtn.Position = UDim2.new(1, -68, 0, 187)
+addMessageBtn.Position = UDim2.new(1, -68, 0, 202)
 addMessageBtn.TextSize = 10
 
 local messageScroll = Instance.new("ScrollingFrame")
-messageScroll.Size = UDim2.new(1, 0, 0, 245)
-messageScroll.Position = UDim2.fromOffset(0, 218)
+messageScroll.Size = UDim2.new(1, 0, 0, 220)
+messageScroll.Position = UDim2.fromOffset(0, 230)
 messageScroll.BackgroundColor3 = Color3.fromRGB(22, 22, 22)
 messageScroll.BorderSizePixel = 0
 messageScroll.ScrollBarThickness = 5
@@ -387,14 +434,15 @@ messageScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
 messageScroll.CanvasSize = UDim2.fromOffset(0, 0)
 messageScroll.Parent = spamPage
 Instance.new("UICorner", messageScroll).CornerRadius = UDim.new(0, 6)
+
 local messageLayout = Instance.new("UIListLayout")
 messageLayout.Padding = UDim.new(0, 4)
 messageLayout.SortOrder = Enum.SortOrder.LayoutOrder
 messageLayout.Parent = messageScroll
 
 local spamStatus = Instance.new("TextLabel")
-spamStatus.Size = UDim2.new(1, 0, 0, 36)
-spamStatus.Position = UDim2.fromOffset(0, 456)
+spamStatus.Size = UDim2.new(1, 0, 0, 34)
+spamStatus.Position = UDim2.fromOffset(0, 458)
 spamStatus.BackgroundTransparency = 1
 spamStatus.Text = "Enter a target and press START SPAM."
 spamStatus.TextColor3 = Color3.fromRGB(185, 185, 185)
@@ -553,14 +601,12 @@ local function toggleAntiKillParts()
     antiKillBtn.Text = AntiKillPartsEnabled and "Anti Kill Parts: ON" or "Anti Kill Parts: OFF"
     antiKillBtn.BackgroundColor3 = AntiKillPartsEnabled and Color3.fromRGB(80,20,20) or Color3.fromRGB(55,55,55)
 
-    if not AntiKillPartsEnabled and localPlayer.Character then
-        local root = localPlayer.Character:FindFirstChild("HumanoidRootPart")
-        if root then
-            for _, part in ipairs(workspace:GetPartBoundsInRadius(root.Position, 15000)) do
-                if part:IsA("BasePart") then
-                    part.CanTouch = true
-                end
+    if not AntiKillPartsEnabled then
+        for part, originalCanTouch in pairs(antiKillModifiedParts) do
+            if part and part.Parent then
+                part.CanTouch = originalCanTouch
             end
+            antiKillModifiedParts[part] = nil
         end
     end
 end
@@ -574,12 +620,13 @@ local function applyAntiKillParts()
             local root = character and character:FindFirstChild("HumanoidRootPart")
             if root then
                 for _, part in ipairs(workspace:GetPartBoundsInRadius(root.Position, 10)) do
-                    if part:IsA("BasePart") and not part:IsDescendantOf(character) then
+                    if part:IsA("BasePart") and not part:IsDescendantOf(character) and part.CanTouch then
+                        antiKillModifiedParts[part] = true
                         part.CanTouch = false
                     end
                 end
             end
-            task.wait(0.15)
+            task.wait(0.20)
         end
         antiKillLoopRunning = false
     end)
@@ -592,8 +639,58 @@ end)
 
 local function setPlayerCollision(player, enabled)
     if player ~= localPlayer and player.Character then
-        setCanCollideOfModelDescendants(player.Character, enabled)
+        for _, part in ipairs(player.Character:GetDescendants()) do
+            if part:IsA("BasePart") then
+                if enabled then
+                    if antiFlingModifiedParts[part] then
+                        part.CanCollide = antiFlingModifiedParts[part]
+                        antiFlingModifiedParts[part] = nil
+                    end
+                elseif part.CanCollide then
+                    antiFlingModifiedParts[part] = true
+                    part.CanCollide = false
+                end
+            end
+        end
     end
+end
+
+local function disconnectAntiFlingTracking()
+    for player, connection in pairs(antiFlingPlayerConnections) do
+        pcall(function() connection:Disconnect() end)
+        antiFlingPlayerConnections[player] = nil
+    end
+end
+
+local function clearAntiFlingChanges()
+    for part, originalCanCollide in pairs(antiFlingModifiedParts) do
+        if part and part.Parent then
+            part.CanCollide = originalCanCollide
+        end
+        antiFlingModifiedParts[part] = nil
+    end
+end
+
+local function trackAntiFlingPlayer(player)
+    if player == localPlayer or not AntiFlingEnabled then return end
+
+    if antiFlingPlayerConnections[player] then
+        pcall(function() antiFlingPlayerConnections[player]:Disconnect() end)
+        antiFlingPlayerConnections[player] = nil
+    end
+
+    if player.Character then
+        setPlayerCollision(player, false)
+    end
+
+    antiFlingPlayerConnections[player] = player.CharacterAdded:Connect(function(character)
+        if not scriptAlive or not AntiFlingEnabled then return end
+        task.defer(function()
+            if AntiFlingEnabled and character.Parent then
+                setPlayerCollision(player, false)
+            end
+        end)
+    end)
 end
 
 local function toggleAntiFling()
@@ -601,44 +698,19 @@ local function toggleAntiFling()
     antiFlingBtn.Text = AntiFlingEnabled and "Anti Fling: ON" or "Anti Fling: OFF"
     antiFlingBtn.BackgroundColor3 = AntiFlingEnabled and Color3.fromRGB(80,20,20) or Color3.fromRGB(55,55,55)
 
-    if not AntiFlingEnabled then
+    disconnectAntiFlingTracking()
+
+    if AntiFlingEnabled then
+        clearAntiFlingChanges()
         for _, player in ipairs(Players:GetPlayers()) do
-            setPlayerCollision(player, true)
+            trackAntiFlingPlayer(player)
         end
     else
-        for _, player in ipairs(Players:GetPlayers()) do
-            setPlayerCollision(player, false)
-        end
+        clearAntiFlingChanges()
     end
 end
 
-antiFlingConnection = nil
-local antiFlingLoopRunning = false
-local function runAntiFlingLoop()
-    if antiFlingLoopRunning then return end
-    antiFlingLoopRunning = true
-    task.spawn(function()
-        while AntiFlingEnabled do
-            for _, player in ipairs(Players:GetPlayers()) do
-                if player ~= localPlayer and player.Character then
-                    for _, part in ipairs(player.Character:GetDescendants()) do
-                        if part:IsA("BasePart") and part.CanCollide then
-                            part.CanCollide = false
-                        end
-                    end
-                end
-            end
-            task.wait(0.15)
-        end
-        antiFlingLoopRunning = false
-    end)
-end
-
-bind(antiFlingBtn.MouseButton1Click, function()
-    toggleAntiFling()
-    if AntiFlingEnabled then runAntiFlingLoop() end
-end)
-
+bind(antiFlingBtn.MouseButton1Click, toggleAntiFling)
 
 local function fling()
     local lp = Players.LocalPlayer
@@ -1074,26 +1146,32 @@ local function getFriendStatus(player)
     return result
 end
 
-local function parseIgnoreText()
+local function refreshIgnoreCache()
+    local rawText = ignoreBox.Text or ""
+    if rawText == cachedIgnoreText then
+        return
+    end
+
     local exact = {}
     local partial = {}
 
-    for term in string.gmatch(ignoreBox.Text or "", "([^,]+)") do
+    for term in string.gmatch(rawText, "([^,]+)") do
         term = string.lower(string.match(term, "^%s*(.-)%s*$") or "")
         term = string.gsub(term, "^@", "")
         if term ~= "" then
             if string.sub(term, 1, 1) == "=" then
                 term = string.match(term, "^=%s*(.-)%s*$") or ""
-                if term ~= "" then
-                    exact[term] = true
-                end
+                if term ~= "" then exact[term] = true end
             else
                 partial[term] = true
             end
         end
     end
 
-    return exact, partial
+    cachedIgnoreText = rawText
+    cachedIgnoreExact = exact
+    cachedIgnorePartial = partial
+    targetCacheDirty = true
 end
 
 local function isIgnoredPlayer(player)
@@ -1109,7 +1187,8 @@ local function isIgnoredPlayer(player)
         return true
     end
 
-    local exact, partial = parseIgnoreText()
+    refreshIgnoreCache()
+    local exact, partial = cachedIgnoreExact, cachedIgnorePartial
     local username = string.lower(player.Name or "")
     local displayName = string.lower(player.DisplayName or "")
 
@@ -1150,12 +1229,27 @@ local function getPlayers(input)
     local players = {}
     input = string.lower(input or "")
 
-    if next(selectedTargets) ~= nil then
+    if next(selectedTargets) ~= nil or next(persistentTargets) ~= nil then
+        local seen = {}
+
         for _, player in pairs(selectedTargets) do
             if player and player.Parent == Players and not isIgnoredPlayer(player) then
                 table.insert(players, player)
+                seen[player.UserId] = true
             end
         end
+
+        for userId, _ in pairs(persistentTargets) do
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player.UserId == userId and player ~= localPlayer
+                    and not seen[player.UserId] and not isIgnoredPlayer(player) then
+                    table.insert(players, player)
+                    seen[player.UserId] = true
+                    break
+                end
+            end
+        end
+
         return sortPlayersAlphabetically(players)
     end
 
@@ -1215,8 +1309,25 @@ end
 
 local rebuildPlayerSelector
 
+local function invalidateTargetCache()
+    targetCacheDirty = true
+end
+
+local function getCachedTargets()
+    local input = string.lower(inputBox.Text or "all")
+    refreshIgnoreCache()
+
+    if targetCacheDirty or cachedTargetInput ~= input then
+        targetCache = getPlayers(input)
+        cachedTargetInput = input
+        targetCacheDirty = false
+    end
+
+    return targetCache
+end
+
 local function updateTargetStatus()
-    local targetPlayers = getPlayers(inputBox.Text)
+    local targetPlayers = getCachedTargets()
     local ignoredCount = getEffectiveIgnoredCount()
     local targetCount = #targetPlayers
 
@@ -1276,6 +1387,9 @@ local function makePlayerRow(player, mode)
     row.Font = Enum.Font.Gotham
     row.TextSize = 11
     row.AutoButtonColor = false
+    row.Active = true
+    row.Selectable = true
+    row.ZIndex = 103
     row.TextXAlignment = Enum.TextXAlignment.Left
     row.Text = string.format("  %s  @%s", player.DisplayName or player.Name, player.Name)
     row.Parent = playerScroll
@@ -1294,15 +1408,19 @@ local function makePlayerRow(player, mode)
         if mode == "targets" then
             if selectedTargets[player.UserId] then
                 selectedTargets[player.UserId] = nil
+                persistentTargets[player.UserId] = nil
             else
                 selectedTargets[player.UserId] = player
+                persistentTargets[player.UserId] = true
             end
+            invalidateTargetCache()
         else
             if selectedIgnored[player.UserId] then
                 selectedIgnored[player.UserId] = nil
             else
                 selectedIgnored[player.UserId] = player
             end
+            invalidateTargetCache()
         end
         rebuildPlayerSelector()
     end))
@@ -1311,6 +1429,9 @@ end
 
 rebuildPlayerSelector = function()
     if not scriptAlive then return end
+
+    -- Always rebuild from the current Players list; the dropdown is a view,
+    -- not a cached target list.
     disconnectList(playerRowConnections)
     for _, child in ipairs(playerScroll:GetChildren()) do
         if child ~= playerLayout then
@@ -1339,6 +1460,8 @@ end
 local function clearCurrentSelection()
     if currentSelectorMode == "targets" then
         table.clear(selectedTargets)
+        table.clear(persistentTargets)
+        invalidateTargetCache()
     else
         table.clear(selectedIgnored)
     end
@@ -1354,7 +1477,6 @@ bind(targetSelectorTab.MouseButton1Click, function()
     end
     currentSelectorMode = "targets"
     selectorOpen = true
-    selectorDrop.Visible = true
     selectorHeader.Text = "TARGET PLAYERS"
     targetSelectorTab.Text = "TARGETS ▲"
     ignoreSelectorTab.Text = "IGNORE ▼"
@@ -1363,6 +1485,7 @@ bind(targetSelectorTab.MouseButton1Click, function()
     selectorSearch.PlaceholderText = "Search targets..."
     selectorSearch.Text = ""
     rebuildPlayerSelector()
+    selectorDrop.Visible = true
 end)
 
 bind(ignoreSelectorTab.MouseButton1Click, function()
@@ -1374,7 +1497,6 @@ bind(ignoreSelectorTab.MouseButton1Click, function()
     end
     currentSelectorMode = "ignore"
     selectorOpen = true
-    selectorDrop.Visible = true
     selectorHeader.Text = "IGNORE PLAYERS"
     targetSelectorTab.Text = "TARGETS ▼"
     ignoreSelectorTab.Text = "IGNORE ▲"
@@ -1383,6 +1505,7 @@ bind(ignoreSelectorTab.MouseButton1Click, function()
     selectorSearch.PlaceholderText = "Search players to ignore..."
     selectorSearch.Text = ""
     rebuildPlayerSelector()
+    selectorDrop.Visible = true
 end)
 
 bind(selectorClearBtn.MouseButton1Click, function()
@@ -1398,11 +1521,13 @@ bind(selectorSearch:GetPropertyChangedSignal("Text"), function()
     end
 end)
 bind(inputBox:GetPropertyChangedSignal("Text"), function()
+    invalidateTargetCache()
     if scriptAlive then updateTargetStatus() end
 end)
 
 bind(ignoreFriendsBtn.MouseButton1Click, function()
     ignoreFriendsEnabled = not ignoreFriendsEnabled
+    invalidateTargetCache()
     ignoreFriendsBtn.Text = ignoreFriendsEnabled and "Ignore Friends: ON" or "Ignore Friends: OFF"
     ignoreFriendsBtn.BackgroundColor3 = ignoreFriendsEnabled and Color3.fromRGB(80,20,20) or Color3.fromRGB(55,55,55)
     if ignoreFriendsEnabled then
@@ -1421,7 +1546,8 @@ end)
 
 local function refreshFlingTargets()
     processedPlayers = {}
-    for _, player in ipairs(getPlayers(inputBox.Text)) do
+    invalidateTargetCache()
+    for _, player in ipairs(getCachedTargets()) do
         processedPlayers[player] = true
     end
     updateTargetStatus()
@@ -1436,19 +1562,17 @@ end
 local function flingPlayers()
     while scriptAlive and flingActive do
         currentInput = string.lower(inputBox.Text or "all")
-        local players = getPlayers(inputBox.Text)
+        local players = getCachedTargets()
         processedPlayers = {}
         for _, player in ipairs(players) do
             processedPlayers[player] = true
         end
 
         if #players == 0 then
-            updateStatusText("Status: No valid targets found")
-            flingActive = false
-            break
-        end
-
-        for _, player in ipairs(players) do
+            updateStatusText("Status: Waiting for targets...")
+            task.wait(0.20)
+        else
+            for _, player in ipairs(players) do
             if not scriptAlive or not flingActive then break end
             if player.Parent == Players and player.Character and not isIgnoredPlayer(player) then
                 updateStatusText("Status: Flinging " .. player.Name)
@@ -1470,10 +1594,10 @@ local function flingPlayers()
                     task.wait(0.05)
                 end
             end
+            end
         end
 
-        updateTargetStatus()
-        task.wait(0.03)
+        task.wait()
     end
     flingLoopRunning = false
 end
@@ -1527,7 +1651,8 @@ end
 bind(toggleBtnMode.MouseButton1Click, toggleFlingMode)
 bind(toggleBtnMain.MouseButton1Click, toggleFling)
 bind(ignoreBox.FocusLost, function()
-    -- The legacy ignore textbox is retained for manual comma-separated entries.
+    refreshIgnoreCache()
+    invalidateTargetCache()
     updateTargetStatus()
     rebuildPlayerSelector()
 end)
@@ -1754,6 +1879,8 @@ bind(spamIntervalBox.FocusLost, function()
 end)
 
 
+-- Performance pass: cached target resolution, event-driven Anti-Fling, tracked Anti-Kill changes,
+-- reduced hot-loop/status work, and conservative fast-target prediction.
 -- Final event wiring / lifecycle
 local function cleanup()
     if not scriptAlive then return end
@@ -1764,27 +1891,18 @@ local function cleanup()
     chatSpamGeneration += 1
 
     -- Restore game state before dropping the feature flags.
-    if AntiFlingEnabled then
-        for _, player in ipairs(Players:GetPlayers()) do
-            if player ~= localPlayer and player.Character then
-                pcall(function()
-                    setCanCollideOfModelDescendants(player.Character, true)
-                end)
-            end
-        end
-    end
+    pcall(disconnectAntiFlingTracking)
+    pcall(clearAntiFlingChanges)
 
-    if AntiKillPartsEnabled and localPlayer.Character then
-        local root = localPlayer.Character:FindFirstChild("HumanoidRootPart")
-        if root then
-            pcall(function()
-                for _, part in ipairs(workspace:GetPartBoundsInRadius(root.Position, 10)) do
-                    if part:IsA("BasePart") and not part:IsDescendantOf(localPlayer.Character) then
-                        part.CanTouch = true
-                    end
+    if AntiKillPartsEnabled then
+        pcall(function()
+            for part, originalCanTouch in pairs(antiKillModifiedParts) do
+                if part and part.Parent then
+                    part.CanTouch = originalCanTouch
                 end
-            end)
-        end
+                antiKillModifiedParts[part] = nil
+            end
+        end)
     end
 
     if isNoclipEnabled then
@@ -1828,10 +1946,35 @@ bind(Players.PlayerAdded, function(player)
     if not scriptAlive then return end
     friendCache[player.UserId] = nil
     friendCacheTime[player.UserId] = nil
-    task.defer(rebuildPlayerSelector)
+    invalidateTargetCache()
+
+    if persistentTargets[player.UserId] then
+        selectedTargets[player.UserId] = player
+        invalidateTargetCache()
+    end
+
+    if AntiFlingEnabled then
+        trackAntiFlingPlayer(player)
+    end
+
+    task.defer(function()
+        rebuildPlayerSelector()
+        if flingActive then
+            processedPlayers = {}
+            for _, target in ipairs(getPlayers(inputBox.Text)) do
+                processedPlayers[target] = true
+            end
+            updateTargetStatus()
+        end
+    end)
 end)
 
 bind(Players.PlayerRemoving, function(player)
+    invalidateTargetCache()
+    if antiFlingPlayerConnections[player] then
+        pcall(function() antiFlingPlayerConnections[player]:Disconnect() end)
+        antiFlingPlayerConnections[player] = nil
+    end
     selectedTargets[player.UserId] = nil
     selectedIgnored[player.UserId] = nil
     friendCache[player.UserId] = nil
@@ -1851,9 +1994,9 @@ AntiFlingEnabled = false
 antiFlingBtn.Text = "Anti Fling: OFF"
 antiFlingBtn.BackgroundColor3 = Color3.fromRGB(55,55,55)
 
-antiAFKEnabled = false
-antiAFKBtn.Text = "Anti-AFK: OFF"
-antiAFKBtn.BackgroundColor3 = Color3.fromRGB(55,55,55)
+setAntiAFK(true)
+antiAFKBtn.Text = "Anti-AFK: ON"
+antiAFKBtn.BackgroundColor3 = Color3.fromRGB(80,20,20)
 
 -- Periodic status refresh: low-frequency, no frame loop.
 task.spawn(function()
@@ -1863,7 +2006,7 @@ task.spawn(function()
             -- Only refresh the player selector when the server population changes
             -- or the user searches; avoid rebuilding it on every tick.
         end
-        task.wait(0.5)
+        task.wait(0.75)
     end
 end)
 
